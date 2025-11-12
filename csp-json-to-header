@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""
+Convert JSON to CSP (Content Security Policy) header format.
+Reads from stdin by default, or from files with -f flag.
+"""
+
+import sys
+import json
+import argparse
+
+
+def json_to_csp_header(csp_dict):
+    """Convert a dictionary to CSP header string."""
+    if not csp_dict:
+        return ""
+
+    # Extract header configuration if present
+    header_config = csp_dict.get("_header_config", "")
+
+    directives = []
+
+    for directive_name, directive_values in csp_dict.items():
+        # Skip the _header_config metadata
+        if directive_name == "_header_config":
+            continue
+
+        if isinstance(directive_values, list):
+            # Join directive name with its values
+            if directive_values:
+                directive_str = f"{directive_name} {' '.join(directive_values)}"
+            else:
+                directive_str = directive_name
+        elif isinstance(directive_values, str):
+            # Single value as string
+            directive_str = f"{directive_name} {directive_values}" if directive_values else directive_name
+        else:
+            # No values, just the directive name
+            directive_str = directive_name
+
+        directives.append(directive_str)
+
+    # Join all directives with semicolons
+    csp_policy = '; '.join(directives)
+
+    # If there's a header configuration, wrap the policy in quotes
+    if header_config:
+        return f'{header_config} "{csp_policy}"'
+    else:
+        return csp_policy
+
+
+def process_input(input_stream):
+    """Process input from a stream and convert JSON to CSP headers."""
+    content = input_stream.read().strip()
+
+    try:
+        data = json.loads(content)
+
+        if isinstance(data, dict):
+            # Single CSP policy
+            csp_header = json_to_csp_header(data)
+            print(csp_header)
+        elif isinstance(data, list):
+            # Multiple CSP policies
+            for policy in data:
+                if isinstance(policy, dict):
+                    csp_header = json_to_csp_header(policy)
+                    print(csp_header)
+                else:
+                    print(f"Error: Invalid policy format in array", file=sys.stderr)
+                    sys.exit(1)
+        else:
+            print(f"Error: Input must be a JSON object or array", file=sys.stderr)
+            sys.exit(1)
+
+    except json.JSONDecodeError as e:
+        print(f"Error: Invalid JSON - {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Convert JSON to CSP header format'
+    )
+    parser.add_argument(
+        '-f', '--files',
+        nargs='+',
+        metavar='FILE',
+        help='Input file(s) to process (default: stdin)'
+    )
+
+    args = parser.parse_args()
+
+    if args.files:
+        # Process files
+        for filename in args.files:
+            try:
+                with open(filename, 'r') as f:
+                    process_input(f)
+            except FileNotFoundError:
+                print(f"Error: File '{filename}' not found", file=sys.stderr)
+                sys.exit(1)
+            except Exception as e:
+                print(f"Error processing '{filename}': {e}", file=sys.stderr)
+                sys.exit(1)
+    else:
+        # Process stdin
+        process_input(sys.stdin)
+
+
+if __name__ == '__main__':
+    main()

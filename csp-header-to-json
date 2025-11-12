@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""
+Convert CSP (Content Security Policy) headers to JSON format.
+Reads from stdin by default, or from files with -f flag.
+"""
+
+import sys
+import json
+import argparse
+
+
+def parse_csp_header(csp_string):
+    """Parse a CSP header string into a dictionary."""
+    original_string = csp_string
+    csp_string = csp_string.strip()
+    if not csp_string:
+        return {}
+
+    result = {}
+    header_config = None
+
+    # Handle Apache/Nginx header configuration format
+    # e.g., "Header always set Content-Security-Policy-Report-Only "policy here""
+    if csp_string.startswith('Header '):
+        # Find the quoted CSP policy
+        quote_start = csp_string.find('"')
+        if quote_start != -1:
+            # Store the header configuration prefix
+            header_config = csp_string[:quote_start].strip()
+            quote_end = csp_string.rfind('"')
+            if quote_end > quote_start:
+                csp_string = csp_string[quote_start + 1:quote_end]
+
+    # Split by semicolons to get directives
+    directives = [d.strip() for d in csp_string.split(';') if d.strip()]
+
+    for directive in directives:
+        parts = directive.split()
+        if not parts:
+            continue
+
+        directive_name = parts[0]
+        directive_values = parts[1:] if len(parts) > 1 else []
+
+        result[directive_name] = directive_values
+
+    # Add header configuration as first key if it exists
+    if header_config:
+        result = {"_header_config": header_config, **result}
+
+    return result
+
+
+def process_input(input_stream):
+    """Process input from a stream and convert CSP headers to JSON."""
+    content = input_stream.read().strip()
+
+    # Handle multiple lines - each line is a separate CSP header
+    lines = [line.strip() for line in content.split('\n') if line.strip()]
+
+    if len(lines) == 1:
+        # Single CSP header
+        result = parse_csp_header(lines[0])
+        print(json.dumps(result, indent=2))
+    else:
+        # Multiple CSP headers
+        results = [parse_csp_header(line) for line in lines]
+        print(json.dumps(results, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Convert CSP headers to JSON format'
+    )
+    parser.add_argument(
+        '-f', '--files',
+        nargs='+',
+        metavar='FILE',
+        help='Input file(s) to process (default: stdin)'
+    )
+
+    args = parser.parse_args()
+
+    if args.files:
+        # Process files
+        for filename in args.files:
+            try:
+                with open(filename, 'r') as f:
+                    process_input(f)
+            except FileNotFoundError:
+                print(f"Error: File '{filename}' not found", file=sys.stderr)
+                sys.exit(1)
+            except Exception as e:
+                print(f"Error processing '{filename}': {e}", file=sys.stderr)
+                sys.exit(1)
+    else:
+        # Process stdin
+        process_input(sys.stdin)
+
+
+if __name__ == '__main__':
+    main()
