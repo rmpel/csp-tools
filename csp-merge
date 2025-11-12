@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""
+CSP Merge Tool - Merge multiple Content Security Policy headers into one
+Usage:
+    csp-merge "csp1" "csp2" ...           # From command-line arguments
+    csp-merge -f file1.txt file2.txt ...  # From files
+    cat csps.txt | csp-merge              # From stdin
+"""
+
+import sys
+import argparse
+import re
+from collections import defaultdict
+
+
+def detect_header_format(header_string):
+    """
+    Detect if the header is in Apache or other web server format and extract the CSP.
+
+    Args:
+        header_string: A full header line (might be Apache format or plain CSP)
+
+    Returns:
+        tuple: (format_info, csp_content)
+               format_info is a dict with format details or None
+               csp_content is the extracted CSP string
+    """
+    header_string = header_string.strip()
+
+    # Apache format with quoted header name: Header [always] set "Content-Security-Policy" "policy content"
+    apache_quoted_pattern = r'^Header\s+(always\s+)?set\s+(["\'])Content-Security-Policy(-Report-Only)?\2(\s+["\'](.+)["\'])?'
+    match = re.match(apache_quoted_pattern, header_string, re.IGNORECASE)
+
+    if match:
+        has_always = match.group(1) is not None
+        header_quote_style = match.group(2)  # The quote used for header name
+        report_only = match.group(3) is not None
+        csp_content = match.group(5) if match.group(5) else ""
+
+        return {
+            'type': 'apache',
+            'always': has_always,
+            'header_quoted': True,
+            'quote_style': header_quote_style,
+            'report_only': report_only
+        }, csp_content
+
+    # Apache format with unquoted header name: Header [always] set Content-Security-Policy "policy content"
+    apache_unquoted_pattern = r'^Header\s+(always\s+)?set\s+Content-Security-Policy(-Report-Only)?\s+["\'](.+)["\']'
+    match = re.match(apache_unquoted_pattern, header_string, re.IGNORECASE)
+
+    if match:
+        has_always = match.group(1) is not None
+        report_only = match.group(2) is not None
+        csp_content = match.group(3) if match.group(3) else ""
+
+        # Determine quote style used for CSP content
+        # Split by the full header name to properly detect quote
+        header_name = 'Content-Security-Policy-Report-Only' if report_only else 'Content-Security-Policy'
+        after_header = header_string.split(header_name)[1].strip()
+        quote_style = '"' if after_header.startswith('"') else "'"
+
+        return {
+            'type': 'apache',
+            'always': has_always,
+            'header_quoted': False,
+            'quote_style': quote_style,
+            'report_only': report_only
+        }, csp_content
+
+    # No special format detected, return as-is
+    return None, header_string
+
+
+def format_output(csp_content, format_info):
+    """
+    Format the CSP output according to the detected format.
+
+    Args:
+        csp_content: The merged CSP string
+        format_info: Format information dict or None
+
+    Returns:
+        str: Formatted output
+    """
+    if not format_info:
+        return csp_content
+
+    if format_info['type'] == 'apache':
+        always_part = "always " if format_info['always'] else ""
+        q = format_info['quote_style']
+        header_name = "Content-Security-Policy-Report-Only" if format_info.get('report_only') else "Content-Security-Policy"
+
+        if format_info['header_quoted']:
+            # Header always set "Content-Security-Policy" "..."
+            return f"Header {always_part}set {q}{header_name}{q} {q}{csp_content}{q}"
+        else:
+            # Header always set Content-Security-Policy "..."
+            return f"Header {always_part}set {header_name} {q}{csp_content}{q}"
+
+    return csp_content
+
+
+def parse_csp(csp_string):
+    """
+    Parse a CSP string into a dictionary of directives and their values.
+
+    Args:
+        csp_string: A CSP header string like "default-src 'self'; script-src 'unsafe-inline'"
+
+    Returns:
+        dict: {directive_name: [value1, value2, ...]}
+    """
+    directives = defaultdict(list)
+
+    # Remove any header name if present (e.g., "Content-Security-Policy: ...")
+    # Only strip if it looks like a header (word chars followed by colon at start)
+    if csp_string.strip().startswith('Content-Security-Policy'):
+        if ':' in csp_string:
+            csp_string = csp_string.split(':', 1)[1]
+
+    # Split by semicolon to get individual directives
+    parts = [part.strip() for part in csp_string.split(';') if part.strip()]
+
+    for part in parts:
+        tokens = part.split()
+        if not tokens:
+            continue
+
+        directive_name = tokens[0]
+        values = tokens[1:] if len(tokens) > 1 else []
+
+        directives[directive_name].extend(values)
+
+    return directives
+
+
+def merge_csp_directives(csp_list_with_format):
+    """
+    Merge multiple CSP dictionaries into one.
+
+    Args:
+        csp_list_with_format: List of tuples (format_info, csp_string)
+
+    Returns:
+        tuple: (first_format_info, merged_directives)
+    """
+    merged = defaultdict(set)
+    first_format = None
+
+    for format_info, csp_string in csp_list_with_format:
+        # Track the first format we encounter
+        if first_format is None and format_info is not None:
+            first_format = format_info
+
+        directives = parse_csp(csp_string)
+        for directive, values in directives.items():
+            merged[directive].update(values)
+
+    # Handle special case: if 'none' is present with other values, remove 'none'
+    # since 'none' means "block all" but other values override it
+    for directive, values in merged.items():
+        if "'none'" in values and len(values) > 1:
+            values.discard("'none'")
+
+    return first_format, merged
+
+
+def consolidate_domains(values):
+    """
+    Consolidate domains to use wildcards where appropriate and remove duplicates.
+
+    Args:
+        values: set of CSP directive values
+
+    Returns:
+        set: Consolidated values
+    """
+    from collections import defaultdict
+    from urllib.parse import urlparse
+
+    # Separate URLs/domains from special values like 'self', 'unsafe-inline', etc.
+    special_values = set()
+    domains = set()
+
+    for value in values:
+        # Special CSP keywords (quoted)
+        if value.startswith("'") and value.endswith("'"):
+            special_values.add(value)
+        # Nonces and hashes
+        elif value.startswith("'nonce-") or value.startswith("'sha"):
+            special_values.add(value)
+        # data:, blob:, etc.
+        elif ':' in value and not value.startswith('http'):
+            special_values.add(value)
+        else:
+            domains.add(value)
+
+    # Group domains by base domain (e.g., google.com, example.com)
+    base_to_subdomains = defaultdict(set)
+    base_to_scheme = {}
+
+    for domain in domains:
+        # Parse to get just the host part
+        if domain.startswith('http://') or domain.startswith('https://'):
+            parsed = urlparse(domain)
+            host = parsed.netloc
+            scheme = parsed.scheme
+        else:
+            host = domain
+            scheme = 'https'
+
+        # Extract base domain (last 2 parts, e.g., google.com from www.google.com)
+        parts = host.split('.')
+        if len(parts) >= 2:
+            base = '.'.join(parts[-2:])
+            key = (base, scheme)
+            base_to_subdomains[key].add(domain)
+            base_to_scheme[key] = scheme
+        else:
+            # Keep as-is if can't parse
+            base_to_subdomains[(host, scheme)].add(domain)
+
+    # Consolidate: if 3+ subdomains of same base, use wildcard and remove covered domains
+    consolidated_domains = set()
+
+    for (base, scheme), domain_set in base_to_subdomains.items():
+        # Check if any existing wildcard covers this base
+        wildcard = f"{scheme}://*.{base}"
+
+        if wildcard in domain_set:
+            # Already have a wildcard, just use it and remove all subdomains
+            consolidated_domains.add(wildcard)
+            # Also keep bare domains (without subdomain) if present
+            bare = f"{scheme}://{base}"
+            if bare in domain_set:
+                consolidated_domains.add(bare)
+        elif len(domain_set) >= 3:
+            # Check if all are proper subdomains (have at least one subdomain level)
+            subdomains = []
+            bare_domains = []
+
+            for d in domain_set:
+                host = d.replace('http://', '').replace('https://', '')
+                # Count dots: if >= 2, it's a subdomain (e.g., www.google.com has 2 dots)
+                if host.count('.') >= 2:
+                    subdomains.append(d)
+                else:
+                    bare_domains.append(d)
+
+            if len(subdomains) >= 3:
+                # Use wildcard for subdomains
+                consolidated_domains.add(wildcard)
+                # Keep bare domains
+                consolidated_domains.update(bare_domains)
+            else:
+                # Not enough subdomains to consolidate
+                consolidated_domains.update(domain_set)
+        else:
+            # Not enough to consolidate
+            consolidated_domains.update(domain_set)
+
+    # Final step: deduplicate http:// vs https:// versions (prefer https)
+    final_domains = set()
+    http_to_https = {}  # Map http URLs to their https equivalents
+
+    for domain in consolidated_domains:
+        if domain.startswith('http://'):
+            # Check if HTTPS version exists
+            https_version = domain.replace('http://', 'https://')
+            http_to_https[domain] = https_version
+        else:
+            final_domains.add(domain)
+
+    # Only add HTTP versions if HTTPS doesn't exist
+    for http_url, https_url in http_to_https.items():
+        if https_url not in consolidated_domains:
+            final_domains.add(http_url)
+
+    return special_values | final_domains
+
+
+def sort_csp_values(values):
+    """
+    Sort CSP values with special ordering:
+    1. 'self' first
+    2. Other special values (blob:, data:, 'nonce-', 'unsafe-', etc.)
+    3. Domains sorted by TLD then by subdomain
+
+    Args:
+        values: iterable of CSP values
+
+    Returns:
+        list: Sorted values
+    """
+    from urllib.parse import urlparse
+
+    self_values = []
+    special_values = []
+    domains = []
+
+    for value in values:
+        if value == "'self'":
+            self_values.append(value)
+        elif value.startswith("'") or ':' in value and not value.startswith('http'):
+            # Special values: 'unsafe-inline', 'nonce-', blob:, data:, etc.
+            special_values.append(value)
+        else:
+            domains.append(value)
+
+    # Sort special values alphabetically
+    special_values.sort()
+
+    # Sort domains by TLD, then by rest of domain
+    def domain_sort_key(domain):
+        # Remove protocol
+        host = domain.replace('http://', '').replace('https://', '')
+        # Split by dots and reverse to sort by TLD first
+        parts = host.split('.')
+        # Return reversed parts for TLD-first sorting
+        return (parts[::-1], domain)
+
+    domains.sort(key=domain_sort_key)
+
+    return self_values + special_values + domains
+
+
+def format_csp(merged_directives):
+    """
+    Format merged directives back into a CSP string.
+
+    Args:
+        merged_directives: dict of {directive: set(values)}
+
+    Returns:
+        str: Formatted CSP header string
+    """
+    parts = []
+
+    # Sort directives: default-src first, report-uri last, rest alphabetically
+    directive_order = []
+
+    # default-src goes first
+    if 'default-src' in merged_directives:
+        directive_order.append('default-src')
+
+    # Add all directives except default-src and report-uri, sorted alphabetically
+    for directive in sorted(merged_directives.keys()):
+        if directive not in ['default-src', 'report-uri']:
+            directive_order.append(directive)
+
+    # report-uri goes last
+    if 'report-uri' in merged_directives:
+        directive_order.append('report-uri')
+
+    for directive in directive_order:
+        values = merged_directives[directive]
+        if values:
+            # Consolidate domains (wildcards and deduplication)
+            consolidated_values = consolidate_domains(values)
+            # Sort values with custom ordering
+            sorted_values = sort_csp_values(consolidated_values)
+            parts.append(f"{directive} {' '.join(sorted_values)}")
+        else:
+            # Directive with no values
+            parts.append(directive)
+
+    return '; '.join(parts)
+
+
+def read_from_files(file_paths):
+    """Read CSP headers from multiple files."""
+    csp_list = []
+    for file_path in file_paths:
+        try:
+            with open(file_path, 'r') as f:
+                content = f.read().strip()
+                # Support multiple CSPs per file (one per line)
+                for line in content.split('\n'):
+                    line = line.strip()
+                    if line and not line.startswith('#'):
+                        csp_list.append(line)
+        except FileNotFoundError:
+            print(f"Error: File not found: {file_path}", file=sys.stderr)
+            sys.exit(1)
+        except Exception as e:
+            print(f"Error reading file {file_path}: {e}", file=sys.stderr)
+            sys.exit(1)
+    return csp_list
+
+
+def read_from_stdin():
+    """Read CSP headers from stdin."""
+    csp_list = []
+    for line in sys.stdin:
+        line = line.strip()
+        if line and not line.startswith('#'):
+            csp_list.append(line)
+    return csp_list
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Merge multiple Content Security Policy (CSP) headers into a single unique CSP.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  csp-merge "default-src 'self'" "script-src 'unsafe-inline'"
+  csp-merge -f csp1.txt csp2.txt
+  echo "default-src 'self'" | csp-merge
+  cat policies.txt | csp-merge
+
+Apache format (automatically detected and preserved):
+  csp-merge 'Header always set "Content-Security-Policy" "default-src '\''self'\''"'
+
+Input format:
+  - Each CSP can be on a separate line
+  - Lines starting with # are ignored (comments)
+  - Headers like "Content-Security-Policy: ..." are automatically stripped
+  - Apache format (Header always set ...) is detected and preserved in output
+        """
+    )
+
+    parser.add_argument(
+        'csp',
+        nargs='*',
+        help='CSP header strings to merge'
+    )
+
+    parser.add_argument(
+        '-f', '--files',
+        nargs='+',
+        metavar='FILE',
+        help='Read CSP headers from files'
+    )
+
+    parser.add_argument(
+        '-v', '--verbose',
+        action='store_true',
+        help='Show verbose output'
+    )
+
+    args = parser.parse_args()
+
+    csp_list = []
+
+    # Collect CSPs from different sources
+    if args.files:
+        csp_list.extend(read_from_files(args.files))
+
+    if args.csp:
+        csp_list.extend(args.csp)
+
+    # If no arguments provided, read from stdin
+    if not csp_list and not sys.stdin.isatty():
+        csp_list.extend(read_from_stdin())
+
+    if not csp_list:
+        parser.print_help()
+        sys.exit(1)
+
+    # Process each CSP to detect format and extract content
+    csp_list_with_format = []
+    for csp in csp_list:
+        format_info, csp_content = detect_header_format(csp)
+        csp_list_with_format.append((format_info, csp_content))
+
+    if args.verbose:
+        print(f"Merging {len(csp_list)} CSP header(s)...", file=sys.stderr)
+        for i, csp in enumerate(csp_list, 1):
+            print(f"  [{i}] {csp}", file=sys.stderr)
+        print(file=sys.stderr)
+
+    # Merge and format
+    first_format, merged = merge_csp_directives(csp_list_with_format)
+    csp_result = format_csp(merged)
+    final_output = format_output(csp_result, first_format)
+
+    print(final_output)
+
+
+if __name__ == '__main__':
+    main()
